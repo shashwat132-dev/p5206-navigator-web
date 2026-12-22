@@ -810,7 +810,7 @@ var state = {
   uploadFiles:{}, uploadNames:{},
   readerCache:{}, readerCacheOrder:[], renderToken:0,
   readerMode:"text", textScale:1, textCache:{}, edgeLines:{}, figureCache:{},
-  figurePending:{},
+  figurePending:{}, figureInfoCache:{},
   readerScrollTop:false, xrefChooser:null,
   pendingAnchor:null, anchorFlashEl:null, anchorScrollAt:0,
   iplChipsOpen:null, pendingIplRow:null
@@ -1512,6 +1512,12 @@ function isFigureCaptionText(text){
   var title = m[1].trim();
   if (title.length > 100 || /(?:\s\.){2,}/.test(title)) return false;
   return isTitleCasePhrase(title);
+}
+/* "Figure 507a. Deleted" names a drawing that is no longer there:
+   it must not pull the printed page inline as a figure. */
+function isDeletedFigureCaption(text){
+  return /^(?:IPL\s+)?Figure\s+\d+[A-Za-z]?\.\s+Deleted\.?$/i
+    .test(String(text || "").replace(/\s+/g, " ").trim());
 }
 
 /* ---------- contents tree (PDF bookmarks) ---------- */
@@ -3525,10 +3531,10 @@ function buildXrefIndex(){
       if ((m = /^(IPL\s+)?Figure\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
           isFigureCaptionText(t))
         add("figure", m[2], !!m[1], m[3], idx + 1);
-      else if ((m = /^Table\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
-               !/(?:\s\.){2,}/.test(m[2]) && m[2].length <= 110 &&
-               !/\.\s+[a-z]/.test(m[2]))
-        add("table", m[1], false, m[2], idx + 1);
+      else if ((m = /^(IPL\s+)?Table\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
+               !/(?:\s\.){2,}/.test(m[3]) && m[3].length <= 110 &&
+               !/\.\s+[a-z]/.test(m[3]))
+        add("table", m[2], !!m[1], m[3], idx + 1);
     });
   });
   (state.outline || []).forEach(function(o){
@@ -3536,9 +3542,9 @@ function buildXrefIndex(){
     if ((m = /^(IPL\s+)?Figure\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
         isFigureCaptionText(t))
       add("figure", m[2], !!m[1], m[3], o.page);
-    else if ((m = /^Table\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
-             m[2].length <= 110)
-      add("table", m[1], false, m[2], o.page);
+    else if ((m = /^(IPL\s+)?Table\s+(\d{1,3}[A-Za-z]?)\.\s+(.+)$/.exec(t)) &&
+             m[3].length <= 110)
+      add("table", m[2], !!m[1], m[3], o.page);
   });
   /* IPL figures known to the parts index even if a caption line was
      not read as one. */
@@ -3554,13 +3560,18 @@ function buildXrefIndex(){
 }
 function xrefLabel(kind, num, ipl){
   return kind === "chapter" ? "Chapter " + num
-    : (ipl ? "IPL Figure " : kind === "figure" ? "Figure " : "Table ") + num;
+    : (ipl ? "IPL " : "") +
+      (kind === "figure" ? "Figure " : "Table ") + num;
 }
 function xrefAnchor(c){
   return xrefLabel(c.kind, c.num, c.ipl) + ". " + c.title;
 }
-/* Returns {target:candidate} | {choices:[candidate]} | null. */
-function resolveXref(kind, num, fromPage, iplFlag){
+/* Returns {target:candidate} | {choices:[candidate]} | null.
+   chapterOverride is the chapter named right after the reference
+   ("(See IPL Figure 1, Chapter 61-10-00)"): resolve there, and
+   nowhere else, so a same-numbered figure in the chapter being
+   read is never substituted for the one meant. */
+function resolveXref(kind, num, fromPage, iplFlag, chapterOverride){
   num = String(num || "").toUpperCase();
   if (kind === "chapter"){
     var sec = null, prefix = null;
@@ -3588,6 +3599,13 @@ function resolveXref(kind, num, fromPage, iplFlag){
     if (iplFlag) return list.filter(function(c){ return c.ipl; });
     var wanted = list.filter(function(c){ return !c.ipl; });
     return wanted.length ? wanted : list;
+  }
+  if (chapterOverride){
+    var named = prefer(
+      index.byKey[kind + "|" + chapterOverride + "|" + num] || []);
+    if (named.length === 1) return {target:named[0]};
+    if (named.length > 1) return {choices:named};
+    return null;
   }
   var here = prefer(index.byKey[kind + "|" + chapter + "|" + num] || []);
   if (here.length === 1) return {target:here[0]};
@@ -3627,31 +3645,100 @@ function xrefChooserHtml(){
 /* Inline text with search highlighting and, when xrefPage is given,
    tappable cross-references resolved from that page. Callers that
    render inside another button (contents/list rows, IPL part cells)
-   pass no xrefPage, so links never nest. */
-var XREF_RE = /\b(?:[Ss]ee\s+)?(?:(IPL)\s+)?(?:Figure|figure|Fig\.|fig\.)\s+(\d{1,3}[A-Za-z]?)(?:\s*-\s*(\d{1,4}[A-Za-z]?))?\b|\b(?:[Ss]ee\s+)?(?:Table|table)\s+(\d{1,3}[A-Za-z]?)\b|\b(?:Chapter|chapter|Section|section)\s+(61-\d{2}-\d{2})\b|\b(61-\d{2}-\d{2})\b/g;
+   pass no xrefPage, so links never nest. Plural lists link each
+   number separately ("IPL Figures 1 and 2", "Figures 1, 2 and 3",
+   "Tables 101 and 102"); alphanumeric numbers work throughout
+   ("IPL Figure 2A"). A chapter named right after the reference
+   ("(See IPL Figure 1, Chapter 61-10-00)", also after a second
+   reference in the same parenthesis) is where it resolves. */
+var XREF_NUM = "\\d{1,3}[A-Za-z]?";
+var XREF_RE = new RegExp(
+  "\\b(?:[Ss]ee\\s+)?(?:(IPL)\\s+)?(Figures|figures|Figs\\.|Tables|tables)" +
+    "\\s+(" + XREF_NUM + "(?:\\s*,\\s*(?:and\\s+)?" + XREF_NUM +
+    "|\\s+and\\s+" + XREF_NUM + ")+)(?![\\dA-Za-z])" +
+  "|\\b(?:[Ss]ee\\s+)?(?:(IPL)\\s+)?(?:Figure|figure|Fig\\.|fig\\.)" +
+    "\\s+(" + XREF_NUM + ")(?:\\s*-\\s*(\\d{1,4}[A-Za-z]?))?\\b" +
+  "|\\b(?:[Ss]ee\\s+)?(?:(IPL)\\s+)?(?:Table|table)\\s+(" + XREF_NUM + ")\\b" +
+  "|\\b(?:Chapter|chapter|Section|section)\\s+(61-\\d{2}-\\d{2})\\b" +
+  "|\\b(61-\\d{2}-\\d{2})\\b", "g");
+function xrefChapterTail(text, endIndex){
+  var m = /^(?:\s+and\s+(?:IPL\s+)?(?:Figures?|Tables?|Figs?\.)\s+\d{1,3}[A-Za-z]?(?:\s*,\s*(?:and\s+)?\d{1,3}[A-Za-z]?|\s+and\s+\d{1,3}[A-Za-z]?)*)?\s*,\s*(?:in\s+)?[Cc]hapter\s+(61-\d{2}-\d{2})\b/
+    .exec(text.slice(endIndex, endIndex + 90)) ||
+    /^\s+in\s+[Cc]hapter\s+(61-\d{2}-\d{2})\b/
+    .exec(text.slice(endIndex, endIndex + 40));
+  return m ? m[1] : "";
+}
 function renderInlineText(text, terms, counter, xrefPage){
   text = String(text == null ? "" : text);
   if (!xrefPage || !state.pageTexts.length)
     return highlightHtml(text, terms, counter);
   var out = "", last = 0, m;
+  /* One tappable number/reference, or null when it does not resolve
+     (the caller then leaves it as plain text). */
+  function xrefButton(kind, num, ipl, chapterOverride, inner){
+    var resolved = resolveXref(kind, num, xrefPage, ipl, chapterOverride);
+    if (!resolved) return null;
+    if (resolved.target){
+      var c = resolved.target;
+      return '<button type="button" class="xref" data-act="xref-go" ' +
+        'data-page="' + c.page + '" data-anchor="' + esc(xrefAnchor(c)) +
+        '" data-mode="' + (c.ipl ? "page" : "text") +
+        '" aria-label="Open ' + esc(xrefLabel(kind, num, ipl)) +
+        (c.title ? ", " + esc(c.title) : "") +
+        ", PDF page " + c.page + '">' + inner + "</button>";
+    }
+    return '<button type="button" class="xref" data-act="xref-choose" ' +
+      'data-kind="' + kind + '" data-num="' + esc(num) +
+      '" data-ipl="' + (ipl ? "1" : "") + '" data-from="' + xrefPage +
+      '" data-chapter="' + esc(chapterOverride || "") +
+      '" aria-label="Choose which ' + esc(xrefLabel(kind, num, ipl)) +
+      '">' + inner + "</button>";
+  }
   XREF_RE.lastIndex = 0;
   while ((m = XREF_RE.exec(text)) !== null){
-    var label = m[0], kind, num, ipl = false, item = "";
-    if (m[2]){ kind = "figure"; num = m[2]; ipl = !!m[1]; item = m[3] || ""; }
-    else if (m[4]){ kind = "table"; num = m[4]; }
-    else { kind = "chapter"; num = m[5] || m[6]; }
+    var label = m[0];
+    if (m[3]){
+      /* Plural list: prefix plain, each number its own link. */
+      var pKind = /^fig/i.test(m[2]) ? "figure" : "table";
+      var pIpl = !!m[1];
+      var pChapter = xrefChapterTail(text, m.index + label.length);
+      out += highlightHtml(text.slice(last, m.index), terms, counter);
+      var firstNum = label.search(/\d/);
+      out += highlightHtml(label.slice(0, firstNum), terms, counter);
+      var rest = label.slice(firstNum), numRe = /\d{1,3}[A-Za-z]?/g, nm,
+          restLast = 0;
+      while ((nm = numRe.exec(rest)) !== null){
+        out += highlightHtml(rest.slice(restLast, nm.index),
+                             terms, counter);
+        var numHtml = highlightHtml(nm[0], terms, counter);
+        out += xrefButton(pKind, nm[0], pIpl, pChapter, numHtml) ||
+               numHtml;
+        restLast = nm.index + nm[0].length;
+      }
+      out += highlightHtml(rest.slice(restLast), terms, counter);
+      last = m.index + label.length;
+      continue;
+    }
+    var kind, num, ipl = false, item = "";
+    if (m[5]){ kind = "figure"; num = m[5]; ipl = !!m[4]; item = m[6] || ""; }
+    else if (m[8]){ kind = "table"; num = m[8]; ipl = !!m[7]; }
+    else { kind = "chapter"; num = m[9] || m[10]; }
+    var chapterOverride = kind === "chapter" ? ""
+      : xrefChapterTail(text, m.index + label.length);
     /* A bare section ref only links when it is a real section, so
        printed footers / data rows naming a chapter stay plain. */
     var resolved = null;
-    if (kind === "chapter" && !m[5] &&
+    if (kind === "chapter" && !m[9] &&
         !state.sections.some(function(s){ return s.ref === num; }))
       resolved = null;
     else if (kind === "figure" && ipl && item){
-      var entry = iplEntryOf(xrefChapterOf(xrefPage), num.toUpperCase(),
-                             item.toUpperCase());
+      var entry = iplEntryOf(chapterOverride || xrefChapterOf(xrefPage),
+                             num.toUpperCase(), item.toUpperCase());
       if (entry) resolved = {iplEntry:entry};
-      else resolved = resolveXref(kind, num, xrefPage, ipl);
-    } else resolved = resolveXref(kind, num, xrefPage, ipl);
+      else resolved = resolveXref(kind, num, xrefPage, ipl,
+                                   chapterOverride);
+    } else resolved = resolveXref(kind, num, xrefPage, ipl,
+                                  chapterOverride);
     if (!resolved) continue;
     out += highlightHtml(text.slice(last, m.index), terms, counter);
     var inner = highlightHtml(label, terms, counter);
@@ -3701,6 +3788,7 @@ function renderInlineText(text, terms, counter, xrefPage){
       out += '<button type="button" class="xref" data-act="xref-choose" ' +
         'data-kind="' + kind + '" data-num="' + esc(num) +
         '" data-ipl="' + (ipl ? "1" : "") + '" data-from="' + xrefPage +
+        '" data-chapter="' + esc(chapterOverride || "") +
         '" aria-label="Choose which ' + esc(xrefLabel(kind, num, ipl)) +
         '">' + inner + "</button>";
     }
@@ -4925,11 +5013,16 @@ function figureFallbackHtml(){
     '<button type="button" class="btn" style="margin-top:.6rem" ' +
     'data-act="figure-open">Open in Page mode</button></div>';
 }
-/* Render the printed page into the Text view's figure slot, at the
-   same width Page mode uses, so tapping the figure opens Page mode
-   from the same cached canvas instead of decoding the image again.
-   The image is rendered client-side from the selected PDF; nothing
-   from the manual is embedded in this file. */
+/* Render the figure into the Text view's figure slot, cropped to
+   the drawing + caption region (see computeFigureCrop) so the body
+   text already shown as extracted text is not duplicated inside a
+   whole-page image and the drawing itself displays larger. The
+   full page is rendered at the same width Page mode uses and stays
+   in the canvas cache, so tapping the figure opens Page mode from
+   that cached canvas instead of decoding the image again. When no
+   crop can be determined confidently the full page is shown, as
+   before. Rendered client-side from the selected PDF; nothing from
+   the manual is embedded in this file. */
 function loadFigureInto(slot, page, caption, token){
   if (!slot) return;
   if (!state.pdf){ slot.innerHTML = figureFallbackHtml(); return; }
@@ -4956,39 +5049,221 @@ function loadFigureInto(slot, page, caption, token){
     rescrollAnchorIfRecent();
   }
   var cached = state.readerCache[key];
-  if (cached){ insert(cached); return; }
-  requestPageCanvas(page, width, 1, "main", {expectFigure:true})
-  .then(function(canvas){
+  var canvasPromise = cached ? Promise.resolve(cached)
+    : requestPageCanvas(page, width, 1, "main", {expectFigure:true});
+  var linesPromise = state.textCache[page]
+    ? Promise.resolve(state.textCache[page])
+    : extractReaderLines(page).catch(function(){ return null; });
+  Promise.all([canvasPromise, figureInfoForPage(page), linesPromise])
+  .then(function(results){
     if (token !== state.renderToken || view.tab !== "read" ||
         state.readerMode !== "text" || view.page !== page) return;
-    insert(canvas);
+    var canvas = results[0], info = results[1];
+    var crop = info && computeFigureCrop(info, results[2]);
+    insert(crop ? croppedFigureCanvas(canvas, crop, info) || canvas
+                : canvas);
   }).catch(function(err){
     if (isRenderCancelled(err) || token !== state.renderToken) return;
     slot.innerHTML = figureFallbackHtml();
   });
 }
-/* Does this page carry a large drawing? Checked from the PDF's own
-   operator list: an image painted over most of the page width and a
-   good part of its height (the header logo, ~237x40pt on every page,
-   does not count; p.45's figure is 471x570pt of 612x792), or a dense
-   vector drawing on a page with little text. Result is cached. */
-function detectLargeFigure(page, textLength){
-  if (state.figureCache[page] !== undefined)
-    return Promise.resolve(state.figureCache[page]);
+/* Copy the crop region out of the full-page canvas. The cached
+   full canvas is left untouched for Page mode. */
+function croppedFigureCanvas(canvas, crop, info){
+  try {
+    var sx = (crop.x0 - info.view[0]) / info.pageW * canvas.width;
+    var sw = (crop.x1 - crop.x0) / info.pageW * canvas.width;
+    var sy = (1 - (crop.y1 - info.view[1]) / info.pageH) * canvas.height;
+    var sh = (crop.y1 - crop.y0) / info.pageH * canvas.height;
+    sx = Math.max(0, Math.floor(sx)); sy = Math.max(0, Math.floor(sy));
+    sw = Math.min(canvas.width - sx, Math.ceil(sw));
+    sh = Math.min(canvas.height - sy, Math.ceil(sh));
+    if (sw < 40 || sh < 40) return null;
+    var copy = document.createElement("canvas");
+    copy.className = "page";
+    copy.width = sw;
+    copy.height = sh;
+    copy.setAttribute("role", "img");
+    copy.setAttribute("aria-label", canvas.getAttribute("aria-label") || "");
+    var ctx = copy.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, sw, sh);
+    ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    return copy;
+  } catch(e){ return null; }
+}
+/* Where the drawing + caption sit on the printed page, in PDF
+   points (origin bottom-left), or null when unsure — the caller
+   then shows the full page. Image figures: the union of the
+   drawing-sized images painted on the page (figures are often
+   tiled, and two figures can share a page), extended sideways for
+   figure labels, down to the caption (plus a wrapped caption line),
+   and clamped below the header / above the footer. If that union
+   would swallow body text (a stray image in the text column), the
+   largest single image group is tried instead, and if that also
+   contains body text there is no crop. Vector figures (no image):
+   caption-anchored — from just below the body text above the
+   caption (first large line gap after a body line), or below the
+   header when no body text precedes it, down to the caption.
+   Audited against Rev. 15: 97 pages carry a drawing image, none
+   has body text inside its image union; the vector-figure pages
+   (e.g. Figure 505a/702/703/706) crop by the caption rule, and a
+   "Figure N. Deleted" caption with no drawing gets no crop. */
+function computeFigureCrop(info, lines){
+  if (!info || info.rotation) return null;
+  var pageW = info.pageW, pageH = info.pageH;
+  if (!pageW || !pageH) return null;
+  var textLines = (lines || []).filter(function(l){
+    return l && typeof l.y === "number" && l.text;
+  }).slice().sort(function(a, b){ return b.y - a.y; });
+  function lineWidth(l){ return (l.end != null ? l.end : l.x) - l.x; }
+  function lowercaseCount(l){
+    return (String(l.text).match(/[a-z]/g) || []).length;
+  }
+  /* A body-text line, as opposed to figure labels (short, mostly
+     capitals, often paired left/right on one baseline). */
+  function isBodyLine(l){
+    return lineWidth(l) > 280 && l.x < 170 && lowercaseCount(l) >= 18 &&
+      !isFigureCaptionText(l.text);
+  }
+  var captions = textLines.filter(function(l){
+    return isFigureCaptionText(l.text) &&
+      !isDeletedFigureCaption(l.text);
+  });
+  var lowestCaption = captions.length
+    ? captions[captions.length - 1] : null;
+  /* Bottom edge: below the caption, including a centred wrapped
+     caption line ("-R3W, -S3W, -6" under Figure 502). */
+  function captionBottom(){
+    if (!lowestCaption) return null;
+    var bottom = lowestCaption.y - 7;
+    var idx = textLines.indexOf(lowestCaption);
+    var next = textLines[idx + 1];
+    if (next && lowestCaption.y - next.y >= 6 &&
+        lowestCaption.y - next.y <= 20 && next.x >= 150 &&
+        lineWidth(next) < 340 && next.y > 70)
+      bottom = next.y - 7;
+    return bottom;
+  }
+  var crop = null;
+  if (info.union){
+    function bodyInside(box){
+      return textLines.some(function(l){
+        return l.y > box[1] + 4 && l.y < box[3] - 4 && isBodyLine(l);
+      });
+    }
+    var base = info.union;
+    if (bodyInside(base)){
+      base = info.group;
+      if (!base || bodyInside(base)) return null;
+    }
+    crop = {x0:base[0], y0:base[1], x1:base[2], y1:base[3]};
+    var capBottom = captionBottom();
+    if (capBottom != null && capBottom < crop.y0 + 4)
+      crop.y0 = Math.min(crop.y0 - 4, capBottom);
+    else crop.y0 -= 4;
+    crop.y1 += 5;
+    /* Figure labels beside/below the drawing, the caption itself
+       and the drawing code: widen to include them. A capitalised
+       label just above the drawing raises the top; body fragments
+       above it (sentence case) do not. */
+    textLines.forEach(function(l){
+      if (l.y > crop.y1 && l.y <= crop.y1 + 22 && l.x >= 120 &&
+          lineWidth(l) < 220 && lowercaseCount(l) === 0 &&
+          l.text.replace(/[^A-Za-z]/g, "").length >= 3)
+        crop.y1 = l.y + (l.size || 10) * 0.9;
+      if (l.y <= crop.y1 + 2 && l.y >= crop.y0 - 2 &&
+          l.y < pageH - 90 && l.y > 66 && !isBodyLine(l)){
+        crop.x0 = Math.min(crop.x0, l.x);
+        crop.x1 = Math.max(crop.x1, l.end != null ? l.end : l.x);
+      }
+    });
+    /* Body text can sit a few points above the image rectangle
+       (its baseline even inside the rectangle's top edge): never
+       let the crop top cut through such a line. */
+    textLines.forEach(function(l){
+      if (l.y > base[3] - 6 && l.y < base[3] + 26 && l.x <= 170 &&
+          lowercaseCount(l) >= 12 && !isFigureCaptionText(l.text))
+        crop.y1 = Math.min(crop.y1, l.y - 4);
+    });
+    crop.x0 -= 10;
+    crop.x1 += 10;
+  } else if (lowestCaption){
+    /* Vector drawing: caption-anchored vertical crop, full width. */
+    var above = textLines.filter(function(l){
+      return l.y > lowestCaption.y + 4 && l.y < pageH - 90;
+    });
+    function isBodyAbove(l){
+      /* Includes the short last line of a paragraph at the body
+         margin ("the full revolution." above Figure 505a). */
+      return lowercaseCount(l) >= 12 &&
+        (lineWidth(l) >= 240 || l.x <= 145);
+    }
+    var top = null;
+    var scan = above.concat([lowestCaption]);
+    for (var i = 0; i + 1 < scan.length; i++){
+      if (scan[i].y - scan[i + 1].y < 38 || !isBodyAbove(scan[i]))
+        continue;
+      /* The body text above the drawing is a block, not a lone
+         line: a report form (Figure 507/508) has one stray line
+         above its caption and the form itself fills the page, so
+         a lone line must not become the crop top. */
+      var bodyBlock = scan.slice(0, i + 1).filter(function(l){
+        return isBodyAbove(l) || (lineWidth(l) > 280 && l.x < 170);
+      }).length;
+      if (bodyBlock >= 3){
+        top = scan[i].y - 10;
+        break;
+      }
+    }
+    if (top == null){
+      if (above.some(isBodyAbove)) return null;
+      top = pageH - 94;
+    }
+    crop = {x0:28, y0:captionBottom(), x1:pageW - 28, y1:top};
+  } else return null;
+  crop.x0 = Math.max(20, crop.x0);
+  crop.x1 = Math.min(pageW - 20, crop.x1);
+  crop.y0 = Math.max(66, crop.y0);
+  crop.y1 = Math.min(pageH - 94, crop.y1);
+  if (crop.x1 - crop.x0 < 150 || crop.y1 - crop.y0 < 85) return null;
+  return crop;
+}
+/* What the PDF's own operator list says about this page's drawing:
+   the union of the drawing-sized images painted on it (the header
+   logo, ~237x40pt at the top of every page, is excluded; figure
+   tiles as small as ~66x81pt count), the largest proximity group of
+   those images, whether one image alone is large (p.45's figure is
+   471x570pt of 612x792), and the vector-path coverage. Coordinates
+   are PDF points, origin bottom-left. Cached per page; the pending
+   promise is shared while in flight. */
+function figureInfoForPage(page){
+  if (state.figureInfoCache[page] !== undefined)
+    return Promise.resolve(state.figureInfoCache[page]);
   if (state.figurePending[page]) return state.figurePending[page];
   if (!state.pdf || typeof pdfjsLib === "undefined" || !pdfjsLib.OPS)
-    return Promise.resolve(false);
+    return Promise.resolve(null);
   var pending = state.pdf.getPage(page).then(function(pdfPage){
     var vp = pdfPage.getViewport({scale:1});
     return pdfPage.getOperatorList().then(function(ops){
       var OPS = pdfjsLib.OPS;
-      var ctm = [1, 0, 0, 1, 0, 0], stack = [], paths = 0, large = false;
-      var vecBox = null;
+      var ctm = [1, 0, 0, 1, 0, 0], stack = [], paths = 0;
+      var vecBox = null, imageLarge = false, images = [];
       function multiply(m, n){
         return [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
                 m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
                 m[0] * n[4] + m[2] * n[5] + m[4],
                 m[1] * n[4] + m[3] * n[5] + m[5]];
+      }
+      function boxOf(points){
+        var xs = points.map(function(p){ return p[0]; });
+        var ys = points.map(function(p){ return p[1]; });
+        return [Math.min.apply(null, xs), Math.min.apply(null, ys),
+                Math.max.apply(null, xs), Math.max.apply(null, ys)];
+      }
+      function transformPoint(x, y){
+        return [ctm[0] * x + ctm[2] * y + ctm[4],
+                ctm[1] * x + ctm[3] * y + ctm[5]];
       }
       ops.fnArray.forEach(function(fn, i){
         var args = ops.argsArray[i];
@@ -5003,21 +5278,18 @@ function detectLargeFigure(page, textLength){
              path is excluded. */
           var box = args && args[2];
           if (box && box.length === 4){
-            var xs = [], ys = [];
-            [[box[0], box[1]], [box[0], box[3]],
-             [box[2], box[1]], [box[2], box[3]]].forEach(function(pt){
-              xs.push(ctm[0] * pt[0] + ctm[2] * pt[1] + ctm[4]);
-              ys.push(ctm[1] * pt[0] + ctm[3] * pt[1] + ctm[5]);
-            });
-            var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
-            var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
-            if (x1 - x0 < vp.width * 0.95 || y1 - y0 < vp.height * 0.95){
-              if (!vecBox) vecBox = [x0, y0, x1, y1];
+            var bb = boxOf([transformPoint(box[0], box[1]),
+                            transformPoint(box[0], box[3]),
+                            transformPoint(box[2], box[1]),
+                            transformPoint(box[2], box[3])]);
+            if (bb[2] - bb[0] < vp.width * 0.95 ||
+                bb[3] - bb[1] < vp.height * 0.95){
+              if (!vecBox) vecBox = bb;
               else {
-                vecBox[0] = Math.min(vecBox[0], x0);
-                vecBox[1] = Math.min(vecBox[1], y0);
-                vecBox[2] = Math.max(vecBox[2], x1);
-                vecBox[3] = Math.max(vecBox[3], y1);
+                vecBox[0] = Math.min(vecBox[0], bb[0]);
+                vecBox[1] = Math.min(vecBox[1], bb[1]);
+                vecBox[2] = Math.max(vecBox[2], bb[2]);
+                vecBox[3] = Math.max(vecBox[3], bb[3]);
               }
             }
           }
@@ -5025,28 +5297,81 @@ function detectLargeFigure(page, textLength){
         else if (fn === OPS.paintImageXObject ||
                  fn === OPS.paintInlineImageXObject ||
                  fn === OPS.paintImageMaskXObject){
-          var w = Math.hypot(ctm[0], ctm[1]);
-          var h = Math.hypot(ctm[2], ctm[3]);
-          if (w > vp.width * 0.4 && h > vp.height * 0.22) large = true;
+          var rect = boxOf([transformPoint(0, 0), transformPoint(0, 1),
+                            transformPoint(1, 0), transformPoint(1, 1)]);
+          var w = rect[2] - rect[0], h = rect[3] - rect[1];
+          if (w > vp.width * 0.4 && h > vp.height * 0.22)
+            imageLarge = true;
+          if (w >= 55 && h >= 35 && rect[1] < vp.height - 85 &&
+              rect[3] > 70 &&
+              !(w > vp.width * 0.95 && h > vp.height * 0.95))
+            images.push(rect);
         }
       });
-      var vectorFigure = paths > 220 && textLength < 1500 && vecBox &&
-        vecBox[2] - vecBox[0] > vp.width * 0.4 &&
-        vecBox[3] - vecBox[1] > vp.height * 0.22;
-      var result = large || !!vectorFigure;
-      state.figureCache[page] = result;
+      function unionOf(boxes){
+        if (!boxes.length) return null;
+        return boxes.reduce(function(u, b){
+          return [Math.min(u[0], b[0]), Math.min(u[1], b[1]),
+                  Math.max(u[2], b[2]), Math.max(u[3], b[3])];
+        }, boxes[0].slice());
+      }
+      /* Proximity groups (tiles of one figure touch or nearly so),
+         largest by area first. */
+      var groups = [];
+      images.forEach(function(rect){
+        var group = null;
+        groups.forEach(function(g){
+          if (!group &&
+              Math.max(g[0] - rect[2], rect[0] - g[2]) <= 40 &&
+              Math.max(g[1] - rect[3], rect[1] - g[3]) <= 40)
+            group = g;
+        });
+        if (group){
+          group[0] = Math.min(group[0], rect[0]);
+          group[1] = Math.min(group[1], rect[1]);
+          group[2] = Math.max(group[2], rect[2]);
+          group[3] = Math.max(group[3], rect[3]);
+        } else groups.push(rect.slice());
+      });
+      groups.sort(function(a, b){
+        return (b[2] - b[0]) * (b[3] - b[1]) -
+               (a[2] - a[0]) * (a[3] - a[1]);
+      });
+      var info = {
+        pageW:vp.width, pageH:vp.height, rotation:vp.rotation || 0,
+        view:pdfPage.view || [0, 0, vp.width, vp.height],
+        union:unionOf(images), group:groups[0] || null,
+        imageLarge:imageLarge, paths:paths,
+        vecLarge:!!(vecBox && vecBox[2] - vecBox[0] > vp.width * 0.4 &&
+                    vecBox[3] - vecBox[1] > vp.height * 0.22)
+      };
+      state.figureInfoCache[page] = info;
       if (!pageRenderBusy(page)){
         try { pdfPage.cleanup(); } catch(e){}
       }
-      return result;
+      return info;
     });
-  }).catch(function(){ return false; });
+  }).catch(function(){ return null; });
   state.figurePending[page] = pending;
   pending.then(function(){
     if (state.figurePending[page] === pending)
       delete state.figurePending[page];
   });
   return pending;
+}
+/* Does this page carry a large drawing? An image painted over most
+   of the page width and a good part of its height, or a dense
+   vector drawing on a page with little text. Result is cached. */
+function detectLargeFigure(page, textLength){
+  if (state.figureCache[page] !== undefined)
+    return Promise.resolve(state.figureCache[page]);
+  return figureInfoForPage(page).then(function(info){
+    if (!info) return false;
+    var result = info.imageLarge ||
+      (info.paths > 220 && textLength < 1500 && info.vecLarge);
+    state.figureCache[page] = result;
+    return result;
+  });
 }
 function displayReaderText(page, lines){
   var stripped = stripReaderLines(lines, state.edgeLines);
@@ -5130,7 +5455,8 @@ function displayReaderText(page, lines){
   var captionIndex = -1, captionText = "";
   blocks.forEach(function(block, i){
     if (captionIndex === -1 && block.type === "caption" &&
-        isFigureCaptionText(block.text)){
+        isFigureCaptionText(block.text) &&
+        !isDeletedFigureCaption(block.text)){
       captionIndex = i;
       captionText = block.text;
     }
@@ -5165,7 +5491,8 @@ function displayReaderText(page, lines){
        while in flight), so each page is checked at most once. */
     var figureBlockIndex = -1;
     blocks.forEach(function(block, i){
-      if (figureBlockIndex === -1 && isFigureCaptionText(block.text))
+      if (figureBlockIndex === -1 && isFigureCaptionText(block.text) &&
+          !isDeletedFigureCaption(block.text))
         figureBlockIndex = i;
     });
     var checkForFigure = function(){
@@ -5743,6 +6070,7 @@ function commitDoc(result, opts){
   cancelAllRenders();
   state.readerCache = {}; state.readerCacheOrder = [];
   state.figureCache = {}; state.figurePending = {};
+  state.figureInfoCache = {};
   state.bookmarkFormOpen = false;
   state.replaceOpen = false;
   state.confirmDelete = false;
@@ -5947,7 +6275,8 @@ document.addEventListener("click", function(e){
       var num = el.getAttribute("data-num") || "";
       var resolved = resolveXref(kind, num,
         +el.getAttribute("data-from") || view.page,
-        el.getAttribute("data-ipl") === "1");
+        el.getAttribute("data-ipl") === "1",
+        el.getAttribute("data-chapter") || "");
       if (resolved && resolved.choices){
         state.xrefChooser = {
           title:xrefLabel(kind, num, el.getAttribute("data-ipl") === "1") +
@@ -6155,7 +6484,8 @@ document.addEventListener("click", function(e){
         state.doc = null; state.pdf = null; state.pdfBytes = null;
         state.outline = []; state.pageTexts = []; state.sections = [];
         state.textCache = {}; state.edgeLines = {}; state.figureCache = {}; state.iplExpanded = {};
-        state.figurePending = {}; state.pendingIplRow = null;
+        state.figurePending = {}; state.figureInfoCache = {};
+        state.pendingIplRow = null;
         iplIndexCache = null; iplIndexSource = null;
         xrefIndexCache = null; xrefIndexSource = null;
         state.xrefChooser = null;
@@ -6311,6 +6641,8 @@ window.P5206App = {searchAll:searchAll, expandSynonyms:expandSynonyms,
                    highlightTermsFor:highlightTermsFor,
                    richLinesFromText:richLinesFromText,
                    detectLargeFigure:detectLargeFigure,
+                   figureInfoForPage:figureInfoForPage,
+                   computeFigureCrop:computeFigureCrop,
                    displaySubject:displaySubject,
                    parseDotLeader:parseDotLeader,
                    resolveTocTarget:resolveTocTarget,
