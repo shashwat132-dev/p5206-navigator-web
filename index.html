@@ -2946,7 +2946,13 @@ function iplCtxMatchesPage(ctx, page){
    when the page is not one of those, so generic rendering applies. */
 function iplTableHtml(page, terms, counter){
   var index = getIplIndex();
-  function inline(text){ return renderInlineText(text, terms, counter); }
+  /* Nomenclature/notes carry cross-references ("SEE FIG. 2 FOR
+     DETAILS") and link like Reader Text; part-number cells are
+     already buttons, so their labels stay plain (no nesting). */
+  function inline(text){
+    return renderInlineText(text, terms, counter, page);
+  }
+  function plain(text){ return renderInlineText(text, terms, counter); }
   function selected(e){
     return view.ipl && view.ipl.chapter === e.chapter &&
       view.ipl.fig === e.fig && view.ipl.item === e.item;
@@ -2955,7 +2961,7 @@ function iplTableHtml(page, terms, counter){
     return '<button type="button" class="ipl-link mono' +
       (cont ? " ipl-cont-part" : "") + '" ' + iplOpenAttrs(e, "figure") +
       ' aria-label="Open ' + esc(label) + " on IPL Figure " + esc(e.fig) +
-      ", item " + esc(e.item) + '">' + inline(label) + "</button>";
+      ", item " + esc(e.item) + '">' + plain(label) + "</button>";
   }
   function figItemCell(e, label){
     return '<button type="button" class="ipl-link mono" ' +
@@ -3560,11 +3566,12 @@ function buildXrefIndex(){
 }
 function xrefLabel(kind, num, ipl){
   return kind === "chapter" ? "Chapter " + num
+    : kind === "paragraph" ? "Paragraph " + num
     : (ipl ? "IPL " : "") +
       (kind === "figure" ? "Figure " : "Table ") + num;
 }
 function xrefAnchor(c){
-  return xrefLabel(c.kind, c.num, c.ipl) + ". " + c.title;
+  return c.anchor || xrefLabel(c.kind, c.num, c.ipl) + ". " + c.title;
 }
 /* Returns {target:candidate} | {choices:[candidate]} | null.
    chapterOverride is the chapter named right after the reference
@@ -3621,6 +3628,187 @@ function resolveXref(kind, num, fromPage, iplFlag, chapterOverride){
     })};
   return null;
 }
+/* ---------- paragraph cross-references ----------
+   "Refer to paragraph 10., Hub Oil Filling, in ASSEMBLY",
+   "See paragraph 4. of REPAIR in 61-10-00",
+   "Refer to paragraph 15.A.(2)", "Refer to paragraph 4B. in the
+   CHECK section": paragraph numbers repeat in every task section
+   of every chapter, so a reference resolves only from what names
+   it — a task section / chapter / heading title written with it,
+   or the section being read. Anything still ambiguous opens the
+   chooser; a reference that names a section where that paragraph
+   does not exist stays plain rather than guessing elsewhere.
+   Targets come from the PDF outline (chapter > task section >
+   numbered paragraph > lettered sub-paragraph) and land anchored
+   on the heading (the sub-paragraph's own step when a letter is
+   named and the outline carries it). */
+var paraIndexCache = null, paraIndexSource = null;
+function paraTaskNorm(task){
+  return String(task || "").replace(/\s+/g, " ").trim().toUpperCase()
+    .replace(/\s*\([^)]*\)\s*$/, "").trim();
+}
+function buildParagraphIndex(){
+  if (paraIndexCache && paraIndexSource === state.outline)
+    return paraIndexCache;
+  var entries = [], tasks = [], chapter = "", task = "", cur = null;
+  function addPara(num, title, name, page){
+    cur = {num:num, title:title, name:name, chapter:chapter,
+           task:task, page:page, subs:{}};
+    entries.push(cur);
+  }
+  (state.outline || []).forEach(function(o){
+    var title = String(o.title || "").replace(/\s+/g, " ").trim();
+    if (!title || !o.page) return;
+    var m;
+    if (o.level === 0){ chapter = title; task = ""; cur = null; return; }
+    if (o.level === 1){
+      if ((m = /^(\d+[A-Z]?)\.\s+(.+)$/.exec(title)) &&
+          !/^61-\d{2}-\d{2}$/.test(chapter)){
+        task = ""; addPara(m[1], title, m[2], o.page);
+      } else {
+        task = title; cur = null;
+        tasks.push({chapter:chapter, task:task, page:o.page});
+      }
+      return;
+    }
+    if (o.level === 2 &&
+        (m = /^(\d+[A-Z]?)\.\s+(.+)$/.exec(title))){
+      addPara(m[1], title, m[2], o.page);
+      return;
+    }
+    if (cur && (m = /^([A-Z]\d?)\.\s+/.exec(title)) &&
+        !cur.subs[m[1]])
+      cur.subs[m[1]] = {page:o.page, title:title};
+  });
+  paraIndexCache = {entries:entries, tasks:tasks};
+  paraIndexSource = state.outline;
+  return paraIndexCache;
+}
+/* The task section a page sits in, from the outline order. */
+function paraContextOf(page){
+  var index = buildParagraphIndex(), found = null;
+  index.tasks.forEach(function(t){ if (t.page <= page) found = t; });
+  return found || {chapter:"", task:"", page:0};
+}
+/* What the words right after the reference name: a task section
+   ("of REPAIR", "in the CHECK section", ", Hub Oil Filling, in
+   ASSEMBLY"), a chapter ("in 61-10-00", "of Chapter 61-10-00"),
+   "this section", or the heading title itself ("paragraph 8.
+   Clearing Fault Codes."). Only task names the manual actually
+   has are accepted, so ordinary prose after the reference is
+   never read as a section. */
+function paragraphRefContext(tail){
+  var text = String(tail || "").slice(0, 110);
+  var ctx = {task:"", chapter:"", title:"", thisSection:false};
+  var m = /\b(?:in|of)\s+(?:[Cc]hapter\s+)?(61-\d{2}-\d{2})\b/
+    .exec(text.slice(0, 80));
+  if (m) ctx.chapter = m[1];
+  if (/^\s*(?:\.|,)?\s*in\s+this\s+section\b/i.test(text))
+    ctx.thisSection = true;
+  var known = {};
+  buildParagraphIndex().tasks.forEach(function(t){
+    known[paraTaskNorm(t.task)] = 1;
+  });
+  function acceptTask(raw){
+    var norm = paraTaskNorm(raw);
+    if (known[norm]){ ctx.task = norm; return true; }
+    /* "DESCRIPTION AND OPERATION" for a task the outline calls
+       "PROPELLER ASSEMBLY - DESCRIPTION AND OPERATION". */
+    var hit = Object.keys(known).filter(function(k){
+      return k.slice(-(norm.length + 3)) === " - " + norm;
+    });
+    if (hit.length){ ctx.task = norm; return true; }
+    return false;
+  }
+  if ((m = /^,\s*([^,.]{3,60}?),\s*in\s+([A-Z][A-Z ]+?)(?=\s+for\b|\.|,|$)/
+        .exec(text))){
+    ctx.title = m[1].trim();
+    acceptTask(m[2]);
+  } else if ((m = /^\s*(?:\.|,)?\s*(?:of|in)\s+(?:the\s+)?([A-Z][A-Z ]+?)(?:\s+section)?(?=\s+of\s+[Cc]hapter|\s+in\s+61-|\.|,|\s+for\b|$)/
+        .exec(text))){
+    acceptTask(m[1]);
+  }
+  if (!ctx.title &&
+      (m = /^\s+([A-Z][A-Za-z]+(?:\s+[A-Za-z]+){1,4})(?=\.)/
+        .exec(text)))
+    ctx.title = m[1].trim();
+  return ctx;
+}
+function paragraphCandidate(entry, refLabel, sub){
+  var subEntry = sub ? entry.subs[sub] : null;
+  return {kind:"paragraph", num:refLabel, ipl:false,
+          title:entry.name, task:paraTaskNorm(entry.task),
+          chapter:/^61-\d{2}-\d{2}$/.test(entry.chapter)
+            ? entry.chapter : "",
+          page:subEntry ? subEntry.page : entry.page,
+          anchor:subEntry ? subEntry.title : entry.title,
+          displayTitle:"Paragraph " +
+            entry.num + (sub ? "." + sub : "") + ". " + entry.name};
+}
+/* Returns {target} | {choices} | null, like resolveXref. */
+function resolveParagraphRef(ref, fromPage, tail){
+  var m = /^(\d+[A-Z]?)(?:\.([A-Z]\d?))?/.exec(String(ref || ""));
+  if (!m) return null;
+  var num = m[1], sub = m[2] || "";
+  var index = buildParagraphIndex();
+  var pool = index.entries.filter(function(e){ return e.num === num; });
+  if (!pool.length) return null;
+  var ctx = paragraphRefContext(tail);
+  var here = paraContextOf(fromPage);
+  var hereChapter = xrefChapterOf(fromPage) || here.chapter;
+  if (ctx.chapter)
+    pool = pool.filter(function(e){ return e.chapter === ctx.chapter; });
+  if (ctx.task)
+    pool = pool.filter(function(e){
+      var norm = paraTaskNorm(e.task);
+      return norm === ctx.task ||
+        norm.slice(-(ctx.task.length + 3)) === " - " + ctx.task;
+    });
+  if (!pool.length) return null;
+  if (ctx.title){
+    var wanted = ctx.title.toLowerCase();
+    var titled = pool.filter(function(e){
+      return e.name.toLowerCase().indexOf(wanted) !== -1;
+    });
+    if (titled.length) pool = titled;
+  }
+  function pick(list){
+    if (!list.length) return null;
+    if (list.length === 1)
+      return {target:paragraphCandidate(list[0], ref, sub)};
+    return {choices:list.slice().sort(function(a, b){
+      return a.chapter < b.chapter ? -1 : a.chapter > b.chapter ? 1
+        : a.page - b.page;
+    }).map(function(e){ return paragraphCandidate(e, ref, sub); })};
+  }
+  if (ctx.thisSection){
+    pool = pool.filter(function(e){
+      return e.chapter === hereChapter &&
+        paraTaskNorm(e.task) === paraTaskNorm(here.task);
+    });
+    return pick(pool);
+  }
+  if (ctx.task || ctx.chapter){
+    /* Named section: the same chapter's one is the one meant;
+       several there, or none there and several elsewhere, is a
+       chooser — never a silent substitution. */
+    var inChapter = pool.filter(function(e){
+      return e.chapter === hereChapter;
+    });
+    if (inChapter.length) return pick(inChapter);
+    return pick(pool);
+  }
+  var inSection = pool.filter(function(e){
+    return e.chapter === hereChapter &&
+      paraTaskNorm(e.task) === paraTaskNorm(here.task);
+  });
+  if (inSection.length) return pick(inSection);
+  var inChapterOnly = pool.filter(function(e){
+    return e.chapter === hereChapter;
+  });
+  if (inChapterOnly.length) return pick(inChapterOnly);
+  return pick(pool);
+}
 function xrefChooserHtml(){
   var ch = state.xrefChooser;
   if (!ch || view.tab !== "read") return "";
@@ -3634,11 +3822,13 @@ function xrefChooserHtml(){
         'data-page="' + c.page + '" data-anchor="' + esc(xrefAnchor(c)) +
         '" data-mode="' + (c.ipl ? "page" : "text") + '" aria-label="Open ' +
         esc(xrefLabel(c.kind, c.num, c.ipl)) + ", " + esc(c.title) +
+        (c.task ? ", " + esc(c.task) : "") +
         (subject ? ", " + esc(subject) : "") + ", PDF page " + c.page + '">' +
         '<span class="xref-choice-title">' +
-        esc(xrefLabel(c.kind, c.num, c.ipl)) + ". " + esc(c.title) +
+        esc(c.displayTitle ||
+          xrefLabel(c.kind, c.num, c.ipl) + ". " + c.title) +
         '</span><span class="xref-choice-meta mono">' +
-        esc([subject, c.chapter, "p. " + num(c.page)]
+        esc([c.task, subject, c.chapter, "p. " + num(c.page)]
           .filter(Boolean).join(" · ")) + "</span></button>";
     }).join("") + "</div>";
 }
@@ -3650,7 +3840,10 @@ function xrefChooserHtml(){
    "Tables 101 and 102"); alphanumeric numbers work throughout
    ("IPL Figure 2A"). A chapter named right after the reference
    ("(See IPL Figure 1, Chapter 61-10-00)", also after a second
-   reference in the same parenthesis) is where it resolves. */
+   reference in the same parenthesis) is where it resolves.
+   "See/Refer to paragraph …" resolves by named or current section
+   (resolveParagraphRef); "SEE FIG. n FOR DETAILS/NHA" in a parts
+   list is that chapter's IPL Figure n. */
 var XREF_NUM = "\\d{1,3}[A-Za-z]?";
 var XREF_RE = new RegExp(
   "\\b(?:[Ss]ee\\s+)?(?:(IPL)\\s+)?(Figures|figures|Figs\\.|Tables|tables)" +
@@ -3660,7 +3853,11 @@ var XREF_RE = new RegExp(
     "\\s+(" + XREF_NUM + ")(?:\\s*-\\s*(\\d{1,4}[A-Za-z]?))?\\b" +
   "|\\b(?:[Ss]ee\\s+)?(?:(IPL)\\s+)?(?:Table|table)\\s+(" + XREF_NUM + ")\\b" +
   "|\\b(?:Chapter|chapter|Section|section)\\s+(61-\\d{2}-\\d{2})\\b" +
-  "|\\b(61-\\d{2}-\\d{2})\\b", "g");
+  "|\\b(61-\\d{2}-\\d{2})\\b" +
+  "|\\b(?:[Ss]ee|[Rr]efer\\s+to)\\s+paragraph\\s+" +
+    "(\\d+[A-Z]?(?:\\.[A-Z]\\d?)?(?:\\.\\(\\d+[a-z]?\\))*(?:\\([a-z0-9]+\\))*)\\.?" +
+  "|\\bSEE\\s+FIG\\.\\s+(\\d{1,2}[A-Za-z]?)" +
+    "(?:\\s+FOR\\s+(?:DETAILS|NHA))?\\b", "g");
 function xrefChapterTail(text, endIndex){
   var m = /^(?:\s+and\s+(?:IPL\s+)?(?:Figures?|Tables?|Figs?\.)\s+\d{1,3}[A-Za-z]?(?:\s*,\s*(?:and\s+)?\d{1,3}[A-Za-z]?|\s+and\s+\d{1,3}[A-Za-z]?)*)?\s*,\s*(?:in\s+)?[Cc]hapter\s+(61-\d{2}-\d{2})\b/
     .exec(text.slice(endIndex, endIndex + 90)) ||
@@ -3719,17 +3916,29 @@ function renderInlineText(text, terms, counter, xrefPage){
       last = m.index + label.length;
       continue;
     }
-    var kind, num, ipl = false, item = "";
+    var kind, num, ipl = false, item = "", paraTail = "";
     if (m[5]){ kind = "figure"; num = m[5]; ipl = !!m[4]; item = m[6] || ""; }
     else if (m[8]){ kind = "table"; num = m[8]; ipl = !!m[7]; }
+    else if (m[11]){ kind = "paragraph"; num = m[11]; }
+    else if (m[12]){ kind = "figure"; num = m[12]; ipl = true; }
     else { kind = "chapter"; num = m[9] || m[10]; }
-    var chapterOverride = kind === "chapter" ? ""
+    var chapterOverride = kind === "chapter" || kind === "paragraph" ? ""
+      : m[12] ? xrefChapterOf(xrefPage)
       : xrefChapterTail(text, m.index + label.length);
     /* A bare section ref only links when it is a real section, so
        printed footers / data rows naming a chapter stay plain. */
     var resolved = null;
     if (kind === "chapter" && !m[9] &&
         !state.sections.some(function(s){ return s.ref === num; }))
+      resolved = null;
+    else if (kind === "paragraph"){
+      paraTail = text.slice(m.index + label.length,
+                            m.index + label.length + 110);
+      resolved = resolveParagraphRef(num, xrefPage, paraTail);
+    }
+    else if (m[12] && !chapterOverride)
+      /* "SEE FIG. n" names this chapter's IPL figure; with no
+         chapter known for the page there is nothing safe to open. */
       resolved = null;
     else if (kind === "figure" && ipl && item){
       var entry = iplEntryOf(chapterOverride || xrefChapterOf(xrefPage),
@@ -3783,13 +3992,16 @@ function renderInlineText(text, terms, counter, xrefPage){
         '" data-mode="' + (c.ipl ? "page" : "text") +
         '" aria-label="Open ' + esc(xrefLabel(kind, num, ipl)) +
         (c.title && kind !== "chapter" ? ", " + esc(c.title) : "") +
+        (c.task ? ", " + esc(c.task) : "") +
         ", PDF page " + targetPage + '">' + inner + "</button>";
     } else {
       out += '<button type="button" class="xref" data-act="xref-choose" ' +
         'data-kind="' + kind + '" data-num="' + esc(num) +
         '" data-ipl="' + (ipl ? "1" : "") + '" data-from="' + xrefPage +
-        '" data-chapter="' + esc(chapterOverride || "") +
-        '" aria-label="Choose which ' + esc(xrefLabel(kind, num, ipl)) +
+        '" data-chapter="' + esc(chapterOverride || "") + '"' +
+        (kind === "paragraph"
+          ? ' data-tail="' + esc(paraTail) + '"' : "") +
+        ' aria-label="Choose which ' + esc(xrefLabel(kind, num, ipl)) +
         '">' + inner + "</button>";
     }
     last = m.index + label.length;
@@ -6273,10 +6485,14 @@ document.addEventListener("click", function(e){
     case "xref-choose": {
       var kind = el.getAttribute("data-kind") || "figure";
       var num = el.getAttribute("data-num") || "";
-      var resolved = resolveXref(kind, num,
-        +el.getAttribute("data-from") || view.page,
-        el.getAttribute("data-ipl") === "1",
-        el.getAttribute("data-chapter") || "");
+      var resolved = kind === "paragraph"
+        ? resolveParagraphRef(num,
+            +el.getAttribute("data-from") || view.page,
+            el.getAttribute("data-tail") || "")
+        : resolveXref(kind, num,
+            +el.getAttribute("data-from") || view.page,
+            el.getAttribute("data-ipl") === "1",
+            el.getAttribute("data-chapter") || "");
       if (resolved && resolved.choices){
         state.xrefChooser = {
           title:xrefLabel(kind, num, el.getAttribute("data-ipl") === "1") +
@@ -6665,6 +6881,9 @@ window.P5206App = {searchAll:searchAll, expandSynonyms:expandSynonyms,
                    iplPartMatches:iplPartMatches,
                    getIplIndex:getIplIndex, iplChapters:iplChapters,
                    resolveXref:resolveXref, buildXrefIndex:buildXrefIndex,
+                   resolveParagraphRef:resolveParagraphRef,
+                   buildParagraphIndex:buildParagraphIndex,
+                   iplTableHtml:iplTableHtml,
                    renderInlineText:renderInlineText,
                    iplHtml:iplHtml,
                    requestPageCanvas:requestPageCanvas};
