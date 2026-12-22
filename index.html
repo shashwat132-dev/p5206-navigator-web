@@ -408,6 +408,29 @@ canvas.page{display:block;background:#fff;border:1px solid var(--border);border-
 .rt-caution .rt-label{color:var(--caution)}
 .rt-note{border-color:var(--note);background:var(--note-bg)}
 .rt-note .rt-label{color:var(--note)}
+/* Table 101 fault-code card: one boxed fault, compact meta chips,
+   plain section labels, numbered steps, pin pairs as a table. */
+.rt-fault{margin-top:.9rem;border:1px solid var(--border);
+  border-radius:.8rem;background:var(--panel);padding:.85rem .9rem .95rem}
+.rt-fault-head{font-size:1.12em;font-weight:800;line-height:1.3}
+.rt-fault-meta{display:flex;flex-wrap:wrap;gap:.4rem;margin-top:.5rem}
+.rt-fault-chip{border:1px solid var(--border);background:var(--surface);
+  border-radius:999px;padding:.12rem .6rem;font-size:.82em;font-weight:700;
+  color:var(--dim)}
+.rt-fault-label{margin:.95rem 0 0;font-size:.92em;font-weight:800;
+  color:var(--accent);line-height:1.35}
+.rt-fault-para{margin-top:.3rem}
+.rt-fault-steps{margin:.45rem 0 0;padding:0;list-style:none}
+.rt-fault-steps>li{margin-top:.55rem;padding-left:2rem;position:relative}
+.rt-fault-steps>li:first-child{margin-top:0}
+.rt-fault-step-num{position:absolute;left:0;top:0;font-weight:800;
+  color:var(--accent)}
+.rt-fault-note{margin-top:.45rem;border:1px solid var(--note);
+  background:var(--note-bg);border-radius:.6rem;padding:.5rem .65rem;
+  font-size:.94em}
+.rt-fault .rt-table-wrap{background:var(--surface);margin-top:.55rem}
+.rt-fault table.rt-pin-table th,.rt-fault table.rt-pin-table td{
+  text-align:center;font-weight:600}
 /* A captioned table renders as a table, columns as printed: compact
    fit-width up to four columns; wider tables scroll sideways inside
    their own box with the first column pinned. */
@@ -3181,6 +3204,9 @@ function stripAnchorMarker(s){
 }
 function blockAnchorText(block){
   if (!block || block.type === "toc" || block.type === "table") return "";
+  if (block.type === "fault")
+    return "Fault " + block.code + " · " + block.name +
+      " Fault Code: " + block.code;
   return ((block.marker ? block.marker + " " : "") +
           (block.text || "")).trim();
 }
@@ -3188,7 +3214,8 @@ function anchorMatchScore(block, anchor){
   var b = normalizeAnchorText(blockAnchorText(block));
   var a = normalizeAnchorText(anchor);
   if (!b || !a) return 0;
-  var bonus = block.type === "section" || block.type === "heading" ? 6
+  var bonus = block.type === "section" || block.type === "heading" ||
+      block.type === "fault" ? 6
     : block.head ? 3 : 0;
   if (b === a) return 100 + bonus;
   var bs = stripAnchorMarker(b), as = stripAnchorMarker(a);
@@ -3258,7 +3285,8 @@ function scrollToPendingAnchor(blocks){
     Array.prototype.forEach.call(stage.querySelectorAll("[data-bi]"),
       function(node){
         var type = node.classList.contains("rt-sec") ? "section"
-          : node.classList.contains("rt-h") ? "heading" : "step";
+          : node.classList.contains("rt-h") ||
+            node.classList.contains("rt-fault") ? "heading" : "step";
         var score = anchorMatchScore(
           {type:type, head:node.classList.contains("rt-step-head"),
            text:node.textContent}, pending.title);
@@ -3821,6 +3849,169 @@ function isSectionHeadingLine(text, line, gap, isFirst){
     !/[,;]$/.test(text) &&
     (isFirst || gap == null || gap >= 15 || (line.size && line.size >= 13));
 }
+/* ---------- Table 101 fault-code cards ----------
+   "Table 101. Troubleshooting by Fault Codes" pages (41 faults in
+   Rev. 15) are one boxed card per fault, parsed straight from the
+   printed lines: Fault Code / Name / Criticality / Channel, then
+   Setting Logic, optional Possible False Indications, and
+   Troubleshooting steps. Parsing from lines (not generic blocks)
+   matters: the generic table logic reads a pin-continuity table
+   ("PEC P2 | PVM P4", then b|A, G|M …) as a table that swallows
+   every following step and fault on the page into garbled rows.
+   A fault segment that does not match the printed shape exactly
+   (labels in order, steps numbered 1,2,3…, table rows matching
+   their header) falls back to the generic plain rendering. */
+var FAULT_SECTION_LABELS = ["Setting Logic", "Possible False Indications",
+                            "Troubleshooting"];
+function faultTableCells(line, inTable){
+  var cells = line.cells && line.cells.length >= 2 ? line.cells : null;
+  if (cells){
+    /* Short cells only: a wrapped step line that happens to split
+       into two long cells is prose, not a table row. */
+    if (cells.every(function(c){ return c && c.length <= 30; }))
+      return cells.slice();
+    return null;
+  }
+  /* Fallback lines (no positions): pin tables still read as text. */
+  var header = /^([A-Z]{2,}\s+P\d)\s+([A-Z]{2,}\s+P\d)$/.exec(line.text);
+  if (header) return [header[1], header[2]];
+  if (inTable){
+    var row = /^(\S{1,3})\s+(\S{1,3})$/.exec(line.text);
+    if (row) return [row[1], row[2]];
+  }
+  return null;
+}
+function parseFaultSegment(seg){
+  var code = /^Fault Code:\s*(\S+)\s*$/.exec(seg[0].text);
+  if (!code || seg.length < 6) return null;
+  var name = /^Fault Name:\s*(.+)$/.exec(seg[1].text);
+  var crit = /^Criticality:\s*(\S+)\s*$/.exec(seg[2].text);
+  var chan = /^Channel:\s*(.+)$/.exec(seg[3].text);
+  if (!name || !crit || !chan || chan[1].length > 30) return null;
+  var fault = {type:"fault", code:code[1], name:name[1].trim(),
+               criticality:crit[1], channel:chan[1].trim(),
+               sections:[], steps:[], intro:[], level:0, x:seg[0].x};
+  var section = null, step = null, table = null;
+  function closeTable(){
+    if (!table) return true;
+    if (table.rows.length < 2) return false;
+    var width = table.rows[0].length;
+    if (!table.rows.every(function(r){ return r.length === width; }))
+      return false;
+    table.header = table.rows[0].some(function(c){
+      return c.length > 2 || /\s|\//.test(c);
+    });
+    if (step) step.tables.push(table);
+    else fault.intro.push(table);
+    table = null;
+    return true;
+  }
+  for (var i = 4; i < seg.length; i++){
+    var line = seg[i], text = line.text, m;
+    var label = null;
+    for (var li = 0; li < FAULT_SECTION_LABELS.length; li++){
+      var prefix = FAULT_SECTION_LABELS[li] + ":";
+      if (text.indexOf(prefix) === 0){
+        label = FAULT_SECTION_LABELS[li];
+        text = text.slice(prefix.length).trim();
+        break;
+      }
+    }
+    if (label){
+      if (!closeTable()) return null;
+      if (fault.sections.some(function(s){ return s.label === label; }) ||
+          (label !== "Setting Logic" && !fault.sections.length) ||
+          (label === "Possible False Indications" && fault.steps.length))
+        return null;
+      section = {label:label, text:""};
+      fault.sections.push(section);
+      step = null;
+      if (!text) continue;
+      /* Label and its first words share the printed line. */
+      line = {text:text, cells:null, x:line.x, y:line.y};
+    }
+    if (!section) return null;
+    if (section.label !== "Troubleshooting"){
+      if (table) return null;
+      section.text = joinReaderText(section.text, text);
+      continue;
+    }
+    if ((m = /^(\d+)\.\s+(.+)$/.exec(text))){
+      if (!closeTable()) return null;
+      if (+m[1] !== fault.steps.length + 1) return null;
+      step = {n:+m[1], text:m[2], notes:[], tables:[]};
+      fault.steps.push(step);
+      continue;
+    }
+    var cells = faultTableCells(line, !!table);
+    if (cells && step){
+      if (!table) table = {rows:[]};
+      table.rows.push(cells);
+      continue;
+    }
+    if (!closeTable()) return null;
+    if ((m = /^Note:\s*(.+)$/.exec(text)) && step){
+      step.notes.push(m[1]);
+      continue;
+    }
+    if (step){
+      /* A note's wrapped lines stay with the note until the next
+         numbered step (Fault 91, step 2). */
+      if (step.notes.length)
+        step.notes[step.notes.length - 1] =
+          joinReaderText(step.notes[step.notes.length - 1], text);
+      else step.text = joinReaderText(step.text, text);
+    } else fault.intro.push(text);
+  }
+  if (!closeTable()) return null;
+  var labels = fault.sections.map(function(s){ return s.label; });
+  if (labels[0] !== "Setting Logic" ||
+      labels[labels.length - 1] !== "Troubleshooting" ||
+      !fault.sections[0].text || !fault.steps.length)
+    return null;
+  return fault;
+}
+/* Whole-page fault layout, or null when this is not a Table 101
+   fault-code page (the other Table 101, Fault Isolation Data in
+   61-10-00, has no Fault Code lines and stays generic). Lines
+   before the caption (the WARNING/NOTE on the first fault page)
+   and after the last fault (Table 102 + Propeller Trim) keep the
+   generic rendering. */
+function faultCardBlocks(lines, page){
+  var capIdx = -1;
+  lines.forEach(function(line, i){
+    if (capIdx === -1 &&
+        /^Table\s+101\.\s+Troubleshooting by Fault Codes\b/.test(line.text))
+      capIdx = i;
+  });
+  if (capIdx === -1) return null;
+  var segments = [], tail = [], lead = [], cur = null, inTail = false;
+  lines.slice(capIdx + 1).forEach(function(line){
+    if (inTail){ tail.push(line); return; }
+    if (/^Fault Code:\s*\S+\s*$/.test(line.text)){
+      cur = [line]; segments.push(cur); return;
+    }
+    if (cur && (isFigureCaptionText(line.text) ||
+                /^Table\s+\d+[A-Za-z]?\.\s+\S/.test(line.text))){
+      inTail = true; tail.push(line); return;
+    }
+    if (cur) cur.push(line); else lead.push(line);
+  });
+  if (!segments.length) return null;
+  var blocks = structureReaderText(lines.slice(0, capIdx), page, true);
+  blocks.push({type:"caption", text:lines[capIdx].text, level:0,
+               x:lines[capIdx].x});
+  if (lead.length)
+    blocks = blocks.concat(structureReaderText(lead, page, true));
+  segments.forEach(function(seg){
+    var fault = parseFaultSegment(seg);
+    if (fault) blocks.push(fault);
+    else blocks = blocks.concat(structureReaderText(seg, page, true));
+  });
+  if (tail.length)
+    blocks = blocks.concat(structureReaderText(tail, page, true));
+  return blocks;
+}
 /* Turn stripped lines into readable blocks: section headings, numbered
    steps with their hierarchy, WARNING/CAUTION/NOTE callouts, table /
    figure captions, tables as rows, and plain paragraphs. Continuation
@@ -3840,6 +4031,10 @@ function structureReaderText(lines, page, noSplit){
     copy.text = cells.filter(Boolean).join(" ");
     return copy;
   }).filter(function(l){ return l.text; });
+  if (!noSplit){
+    var faultBlocks = faultCardBlocks(lines, page);
+    if (faultBlocks) return faultBlocks;
+  }
   /* Side-by-side duplicate columns (List of Effective Pages, Numerical
      Index): the same header repeats across the page and the two
      streams interleave by baseline. Split at the vertical gutter and
@@ -4563,6 +4758,58 @@ function readerTextHtml(blocks, terms, figureIndex, page){
       return '<div class="rt-callout rt-' + block.label.toLowerCase() + '"' + biAttr + ">" +
         '<span class="rt-label">' + block.label + ":</span>" +
         (block.text ? " " + inline(block.text) : "") + "</div>";
+    if (block.type === "fault"){
+      function faultTable(table){
+        var rows = table.rows, head = table.header ? rows[0] : null;
+        var body = head ? rows.slice(1) : rows;
+        var pin = rows[0].length === 2;
+        return '<div class="rt-table-wrap"><table class="rt-table' +
+          (pin ? " rt-pin-table" : "") +
+          '" aria-label="Pin continuity table">' +
+          (head ? "<thead><tr>" + head.map(function(c){
+            return "<th>" + inline(c) + "</th>";
+          }).join("") + "</tr></thead>" : "") +
+          "<tbody>" + body.map(function(row){
+            return "<tr>" + row.map(function(c){
+              return "<td>" + inline(c) + "</td>";
+            }).join("") + "</tr>";
+          }).join("") + "</tbody></table></div>";
+      }
+      var faultHtml = '<article class="rt-fault"' + biAttr + ">" +
+        '<h4 class="rt-fault-head">' +
+        inline("Fault " + block.code + " · " + block.name) + "</h4>" +
+        '<div class="rt-fault-meta">' +
+        '<span class="rt-fault-chip">' +
+        inline("Criticality " + block.criticality) + "</span>" +
+        '<span class="rt-fault-chip">' + inline(block.channel) +
+        "</span></div>";
+      block.sections.forEach(function(section){
+        faultHtml += '<h5 class="rt-fault-label">' + inline(section.label) +
+          "</h5>";
+        if (section.label !== "Troubleshooting"){
+          if (section.text)
+            faultHtml += '<p class="rt-fault-para">' +
+              inline(section.text) + "</p>";
+          return;
+        }
+        block.intro.forEach(function(item){
+          faultHtml += typeof item === "string"
+            ? '<p class="rt-fault-para">' + inline(item) + "</p>"
+            : faultTable(item);
+        });
+        faultHtml += '<ol class="rt-fault-steps">' +
+          block.steps.map(function(step){
+            return "<li>" + '<span class="rt-fault-step-num">' +
+              step.n + ".</span>" + inline(step.text) +
+              step.tables.map(faultTable).join("") +
+              step.notes.map(function(note){
+                return '<div class="rt-fault-note">' +
+                  inline("Note: " + note) + "</div>";
+              }).join("") + "</li>";
+          }).join("") + "</ol>";
+      });
+      return faultHtml + "</article>";
+    }
     if (block.type === "table"){
       /* A real table, columns as printed — never stacked cards.
          Up to four columns fit the phone width with widths weighted
@@ -5618,9 +5865,6 @@ function init(){
   });
   showLoading("Opening P5206 Propeller Navigator…", false);
   idbGet().then(function(cache){
-    /* Website build: manual PDF beside index.html auto-loads.
-       Cached copy is used only when it matches the site file size,
-       so replacing the manual PDF (same name) updates everyone. */
     if (location.protocol.indexOf("http") === 0){
       return fetch("p5206%20REV.%2016.pdf", {cache:"no-cache"}).then(function(r){
         if (!r.ok) throw new Error("no site pdf");
@@ -6053,6 +6297,7 @@ window.P5206App = {searchAll:searchAll, expandSynonyms:expandSynonyms,
                    computeEdgeLineKeys:computeEdgeLineKeys,
                    stripReaderLines:stripReaderLines,
                    structureReaderText:structureReaderText,
+                   parseFaultSegment:parseFaultSegment,
                    readerTextHtml:readerTextHtml,
                    highlightTermsFor:highlightTermsFor,
                    richLinesFromText:richLinesFromText,
