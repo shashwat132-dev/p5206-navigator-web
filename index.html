@@ -3882,11 +3882,14 @@ function faultTableCells(line, inTable){
   return null;
 }
 function parseFaultSegment(seg){
-  var code = /^Fault Code:\s*(\S+)\s*$/.exec(seg[0].text);
+  /* Labels tolerate a space before the colon ("Troubleshooting :",
+     Fault 24): bold label and punctuation can be separate PDF text
+     items, joined with a space in the extracted line. */
+  var code = /^Fault Code\s*:\s*(\S+)\s*$/.exec(seg[0].text);
   if (!code || seg.length < 6) return null;
-  var name = /^Fault Name:\s*(.+)$/.exec(seg[1].text);
-  var crit = /^Criticality:\s*(\S+)\s*$/.exec(seg[2].text);
-  var chan = /^Channel:\s*(.+)$/.exec(seg[3].text);
+  var name = /^Fault Name\s*:\s*(.+)$/.exec(seg[1].text);
+  var crit = /^Criticality\s*:\s*(\S+)\s*$/.exec(seg[2].text);
+  var chan = /^Channel\s*:\s*(.+)$/.exec(seg[3].text);
   if (!name || !crit || !chan || chan[1].length > 30) return null;
   var fault = {type:"fault", code:code[1], name:name[1].trim(),
                criticality:crit[1], channel:chan[1].trim(),
@@ -3910,10 +3913,12 @@ function parseFaultSegment(seg){
     var line = seg[i], text = line.text, m;
     var label = null;
     for (var li = 0; li < FAULT_SECTION_LABELS.length; li++){
-      var prefix = FAULT_SECTION_LABELS[li] + ":";
-      if (text.indexOf(prefix) === 0){
+      if (text.indexOf(FAULT_SECTION_LABELS[li]) !== 0) continue;
+      var rest = /^\s*:\s*(.*)$/.exec(
+        text.slice(FAULT_SECTION_LABELS[li].length));
+      if (rest){
         label = FAULT_SECTION_LABELS[li];
-        text = text.slice(prefix.length).trim();
+        text = rest[1].trim();
         break;
       }
     }
@@ -3936,7 +3941,11 @@ function parseFaultSegment(seg){
       section.text = joinReaderText(section.text, text);
       continue;
     }
-    if ((m = /^(\d+)\.\s+(.+)$/.exec(text))){
+    /* The bold step number is its own PDF text item on most fault
+       pages, so the extracted line reads "1 . Deleted." (space before
+       the period) in both the rich lines and the cached plain lines;
+       only the first fault page extracts as "1. Deleted.". */
+    if ((m = /^(\d+)\s*\.\s+(.+)$/.exec(text))){
       if (!closeTable()) return null;
       if (+m[1] !== fault.steps.length + 1) return null;
       step = {n:+m[1], text:m[2], notes:[], tables:[]};
@@ -3988,7 +3997,7 @@ function faultCardBlocks(lines, page){
   var segments = [], tail = [], lead = [], cur = null, inTail = false;
   lines.slice(capIdx + 1).forEach(function(line){
     if (inTail){ tail.push(line); return; }
-    if (/^Fault Code:\s*\S+\s*$/.test(line.text)){
+    if (/^Fault Code\s*:\s*\S+\s*$/.test(line.text)){
       cur = [line]; segments.push(cur); return;
     }
     if (cur && (isFigureCaptionText(line.text) ||
