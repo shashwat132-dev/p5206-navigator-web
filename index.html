@@ -543,6 +543,25 @@ button.rt-toc-row:active{background:var(--panel)}
 table.rt-table tr.ipl-selected td{background:var(--indigo-bg)}
 .ipl-table-hint{margin-top:.7rem;font-size:.8125rem;color:var(--dim)}
 .reader-text>.ipl-table-hint:first-child{margin-top:0}
+/* IPL figure page in Text mode: caption + item list only (the
+   drawing is Page mode, where figure pages open by default).
+   One row per item — number, part, nomenclature — tapping through
+   to that item's Detailed Parts List row, like the chips above. */
+.ipl-fig-items{margin-top:.55rem;border-top:1px solid var(--border)}
+.ipl-fig-item{display:flex;align-items:baseline;gap:.65rem;width:100%;
+  text-align:left;padding:.55rem .35rem;
+  border-bottom:1px solid var(--border);
+  touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.ipl-fig-item:active{background:var(--panel)}
+.ipl-fig-item.selected{background:var(--indigo-bg)}
+.ipl-fig-item-num{flex:none;min-width:2.6rem;font-weight:800;
+  color:var(--accent)}
+.ipl-fig-item-main{flex:1;min-width:0}
+.ipl-fig-item-part{font-weight:700;overflow-wrap:anywhere}
+.ipl-fig-item-nom{display:block;font-size:.92em;color:var(--dim);
+  overflow-wrap:break-word}
+.ipl-fig-item-meta{flex:none;font-size:.8em;color:var(--dim);
+  white-space:nowrap}
 /* IPL tab: chapter dropdowns with compact figure/index rows */
 .ipl-chapter-head-row{display:flex;align-items:center;gap:.35rem;
   padding-right:.35rem}
@@ -819,7 +838,7 @@ var state = {
   figurePending:{}, figureInfoCache:{},
   readerScrollTop:false, xrefChooser:null,
   pendingAnchor:null, anchorFlashEl:null, anchorScrollAt:0,
-  iplChipsOpen:null, pendingIplRow:null
+  iplChipsOpen:null, pendingIplRow:null, iplFigureForcedPage:false
 };
 var view = {tab:"home", searchQuery:"", page:1, highlight:"", anchor:"",
             ipl:null};
@@ -2274,6 +2293,12 @@ function applyEntry(entry, restoreScroll){
           page:entry.tab === "read" ? readablePage(entry.page) : entry.page,
           highlight:entry.highlight || "", anchor:entry.anchor || "",
           ipl:entry.ipl || null};
+  /* Page mode on an IPL figure page is the forced default (see
+     navigate) until the reader toggles mode themselves; paging or
+     jumping off the figure then returns to Text, while a Page mode
+     chosen by hand carries over. */
+  state.iplFigureForcedPage = view.tab === "read" &&
+    state.readerMode === "page" && !!iplFigureForPage(view.page);
   /* A new page (or a newly selected IPL item) starts with its item
      chips shown, however the reader arrived there. */
   if (view.page !== prevPage || iplCtxKey(view.ipl) !== prevIplKey)
@@ -2305,7 +2330,20 @@ function navigate(next){
   var dest = Object.assign({}, base, next, {scrollY:0});
   if (dest.tab === "read") dest.page = readablePage(dest.page);
   else { dest.anchor = ""; dest.ipl = null; dest.readerMode = null; }
-  if (dest.tab === "read" && !next.readerMode && base.tab !== "read")
+  /* An IPL figure page opens as the drawing (Page mode) however it
+     is reached — IPL tab, part-number tap, contents, search, Read
+     tab, Go to page, cross-reference — because its extracted text
+     is balloon labels in reading order ("70 80 WIRE LEAD BLOCK…"),
+     not prose. Text stays one tap away and there shows the
+     caption + item list only. Leaving a figure whose Page mode
+     was forced this way returns to Text, the Reader default. */
+  var sameReadPage = base.tab === "read" && dest.page === base.page;
+  if (dest.tab === "read" && state.pdf && !sameReadPage &&
+      iplFigureForPage(dest.page))
+    dest.readerMode = "page";
+  else if (dest.tab === "read" && !next.readerMode && !sameReadPage &&
+           (base.tab !== "read" ||
+            (state.iplFigureForcedPage && iplFigureForPage(base.page))))
     dest.readerMode = "text";
   var same = dest.tab === base.tab && dest.searchQuery === base.searchQuery &&
     (dest.tab !== "read" || (dest.page === base.page &&
@@ -2716,6 +2754,14 @@ function getIplIndex(){
 function iplFigureObj(chapter, fig){
   return getIplIndex().figures[chapter + "|" + fig] || null;
 }
+/* The IPL figure object when this PDF page is an IPL figure
+   (drawing) page, else null. Derived from the caption pages in
+   the selected PDF, so every figure page is recognised however
+   the reader arrives there. */
+function iplFigureForPage(page){
+  if (!page || !state.pageTexts.length) return null;
+  return getIplIndex().figurePages[page] || null;
+}
 function iplEntryOf(chapter, fig, item){
   var fo = iplFigureObj(chapter, fig);
   return fo ? fo.itemMap[item] || null : null;
@@ -2945,6 +2991,58 @@ function iplCtxMatchesPage(ctx, page){
   var fo = iplFigureObj(ctx.chapter, ctx.fig);
   return page === (fo ? fo.figurePage : 0) || page === entry.dplPage;
 }
+/* Reader Text for an IPL figure page: the caption and the item
+   list only. The drawing's extracted text is balloon labels in
+   reading order ("70 80 WIRE LEAD BLOCK 60 120…" on 61-10-00
+   Fig 3; the other figures extract to the caption alone), which
+   reads as nonsense — the drawing itself is Page mode, where
+   figure pages open by default, and the item chips sit in the
+   panel above. Each row taps through to that item's Detailed
+   Parts List row, exactly like its chip. */
+function iplFigureTextHtml(fo, terms, counter){
+  var caption = "IPL Figure " + fo.fig +
+    (fo.caption ? ". " + fo.caption : "");
+  var html = '<h4 class="rt-caption" data-bi="0">' +
+    highlightHtml(caption, terms, counter) + "</h4>";
+  if (!fo.items.length)
+    return html + '<p class="ipl-table-hint">No items could be ' +
+      "read for this figure from the PDF text. Switch to Page " +
+      "for the drawing.</p>";
+  return html +
+    '<p class="ipl-table-hint">Tap an item to open its ' +
+    "parts-list row. Switch to Page for the drawing.</p>" +
+    '<ul class="ipl-fig-items">' +
+    fo.items.map(function(e){
+      var nom = iplDisplayNomenclature(e);
+      var meta = [];
+      if (e.upa) meta.push("UPA " + e.upa);
+      if (e.req) meta.push("Req " + e.req);
+      if (e.notIllustrated) meta.push("not illus.");
+      var selected = !!view.ipl && view.ipl.chapter === e.chapter &&
+        view.ipl.fig === e.fig && view.ipl.item === e.item;
+      return '<li><button type="button" class="ipl-fig-item' +
+        (selected ? " selected" : "") + '" ' +
+        iplOpenAttrs(e, "list") + ' aria-label="' +
+        (e.dplPage ? "Open the parts list row for item "
+                   : "Select item ") + esc(e.item) +
+        (e.part ? ", " + esc(e.part) : "") +
+        (nom ? " " + esc(nom) : "") + '">' +
+        '<span class="ipl-fig-item-num mono">' + esc(e.item) +
+        "</span>" +
+        '<span class="ipl-fig-item-main">' +
+        (e.part
+          ? '<span class="ipl-fig-item-part mono">' +
+            highlightHtml(e.part, terms, counter) + "</span>" : "") +
+        (nom
+          ? '<span class="ipl-fig-item-nom">' +
+            highlightHtml(nom, terms, counter) + "</span>" : "") +
+        "</span>" +
+        (meta.length
+          ? '<span class="ipl-fig-item-meta mono">' +
+            esc(meta.join(" · ")) + "</span>" : "") +
+        "</button></li>";
+    }).join("") + "</ul>";
+}
 /* Reader Text for a Numerical Index / Detailed Parts List page:
    the printed columns as a real table (the generic table builder
    merged the index's two side-by-side column groups), with every
@@ -3113,9 +3211,10 @@ function infoHtml(){
     "caption (tap the figure for the full page); Read → Page shows the " +
     "printed page itself.</p>" +
     '<p style="margin-top:.5rem">IPL tab groups the Illustrated Parts ' +
-    "List by chapter, with part-number search. Every figure page shows its item " +
-    "chips above the drawing — tap an item number to jump to that " +
-    "part's list row. Tap a part number or Fig-Item in the Numerical " +
+    "List by chapter, with part-number search. IPL figure pages open " +
+    "on the drawing, with their item chips above it — tap an item " +
+    "number to jump to that part's list row; Text on a figure page " +
+    "lists the figure's items instead. Tap a part number or Fig-Item in the Numerical " +
     "Index or Detailed Parts List to open its figure. Searching a " +
     "part number lists every figure place it is used.</p>" +
     '<p class="dim" style="margin-top:.5rem">Search and contents are extracted from this ' +
@@ -5596,6 +5695,43 @@ function displayReaderText(page, lines){
   var stripped = stripReaderLines(lines, state.edgeLines);
   var stage = $("readerStage");
   var token = state.renderToken;
+  /* IPL figure page in Text mode: caption + item list only, never
+     the balloon-label text dump (see iplFigureTextHtml). The item
+     chips are already in the panel above the stage. */
+  var iplFig = iplFigureForPage(page);
+  if (iplFig){
+    if (state.pendingIplRow && state.pendingIplRow.page !== page)
+      state.pendingIplRow = null;
+    var figCounter = {matches:0};
+    stage.innerHTML = '<div class="reader-text" style="font-size:' +
+      (1.0625 * state.textScale).toFixed(3) + 'rem">' +
+      iplFigureTextHtml(iplFig, highlightTermsFor(view.highlight),
+                        figCounter) + "</div>";
+    $("readerStatus").textContent = "p. " + num(page) +
+      " · IPL Figure " + iplFig.fig + " · " +
+      num(iplFig.items.length) +
+      (iplFig.items.length === 1 ? " item" : " items") +
+      (view.highlight
+        ? " · " + num(figCounter.matches) + " match" +
+          (figCounter.matches === 1 ? "" : "es") + " for “" +
+          view.highlight + "”"
+        : "");
+    if (state.pendingAnchor && state.pendingAnchor.page === page)
+      state.pendingAnchor = null;
+    if (figCounter.matches && !state.readerScrollTop){
+      var figMark = stage.querySelector("mark");
+      if (figMark) requestAnimationFrame(function(){
+        figMark.scrollIntoView({block:"center"});
+      });
+    } else if (state.readerScrollTop){
+      requestAnimationFrame(function(){
+        $("readerView").scrollIntoView({block:"start"});
+      });
+    }
+    state.readerScrollTop = false;
+    prefetchReaderText(page + 1);
+    return;
+  }
   if (!stripped.length || stripped.every(function(l){ return isBlankPageLine(l.text); })){
     stage.innerHTML = '<div class="reader-blank"><p><strong>Blank page</strong> ' +
       "in the printed manual.</p>" +
@@ -5761,6 +5897,9 @@ function displayReaderText(page, lines){
 }
 function renderReaderText(){
   var page = view.page, token = ++state.renderToken;
+  /* An IPL figure page needs no text extraction in Text mode —
+     caption + item list come from the IPL index. */
+  if (iplFigureForPage(page)){ displayReaderText(page, []); return; }
   var cached = state.textCache[page];
   if (cached){ displayReaderText(page, cached); return; }
   if (!state.pdf){ displayReaderText(page, fallbackReaderLines(page)); return; }
@@ -6153,11 +6292,25 @@ function prefetchNextPage(page, width){
   else setTimeout(run, 900);
 }
 function setReaderPage(page){
+  var wasIplFigure = !!iplFigureForPage(view.page);
   view.page = readablePage(page);
   view.anchor = "";
   /* Paging with Prev/Next: the IPL panel is derived from the new
      page, chips start shown again, and a selected item only carries
-     over to its own figure / parts-list page. */
+     over to its own figure / parts-list page. Paging onto an IPL
+     figure page opens the drawing (Page mode), like every other
+     arrival; paging off it returns to Text when Page mode was
+     forced for the figure, and keeps a Page mode chosen by hand. */
+  if (state.pdf && iplFigureForPage(view.page)){
+    if (state.readerMode !== "page"){
+      state.readerMode = "page";
+      state.iplFigureForcedPage = true;
+    }
+  } else if (wasIplFigure && state.iplFigureForcedPage &&
+             state.readerMode === "page"){
+    state.readerMode = "text";
+    state.iplFigureForcedPage = false;
+  }
   state.iplChipsOpen = null;
   if (view.ipl && !iplCtxMatchesPage(view.ipl, view.page))
     view.ipl = null;
@@ -6308,8 +6461,10 @@ function commitDoc(result, opts){
   state.edgeLines = computeEdgeLineKeys(result.pageTexts);
   state.textCache = {};
   /* Full extracted text is the default Reader view every time; the
-     printed Page toggle applies to that visit only. */
+     printed Page toggle applies to that visit only. (IPL figure
+     pages are the exception: they open on the drawing.) */
   state.readerMode = "text";
+  state.iplFigureForcedPage = false;
   state.textScale = docPrefs.textScale > 0
     ? Math.min(1.5, Math.max(0.9, docPrefs.textScale)) : 1;
   saveDocPrefs();
@@ -6639,6 +6794,9 @@ document.addEventListener("click", function(e){
       var mode = el.getAttribute("data-mode") === "text" ? "text" : "page";
       if (mode !== state.readerMode){
         state.readerMode = mode;
+        /* A mode chosen by hand is no longer the forced IPL-figure
+           default, so it carries over when paging away. */
+        state.iplFigureForcedPage = false;
         syncEntryInPlace();
         updateReader();
       }
@@ -6648,6 +6806,7 @@ document.addEventListener("click", function(e){
       /* Inline figure tapped: full printed page, fit width. The canvas
          is already cached at this width, so it opens instantly. */
       state.readerMode = "page";
+      state.iplFigureForcedPage = false;
       state.zoom = 1;
       state.readerScrollTop = true;
       syncEntryInPlace();
