@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<!-- Always revalidate the app itself: a stale cached copy once made
+     newly added reference links look broken on the live site, while
+     the manual PDF/index stay cached on-device as before. -->
+<meta http-equiv="Cache-Control" content="no-cache, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
 <link rel="icon" href="data:,">
 <title>P5206 Propeller Navigator</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
@@ -316,7 +322,7 @@ button.ch-page:active{color:var(--accent)}
 /* Cross-references in Reader Text ("See Figure 1", "Table 601",
    "Chapter 61-20-00") are tappable inline, resolved within the
    chapter being read; an ambiguous one opens this chooser. */
-.xref{display:inline;min-height:0;margin:0 -.06em;padding:0 .06em;
+.xref{display:inline;min-height:0;margin:0 -.06em;padding:.14em .08em;
   border-bottom:1.5px solid var(--accent);border-radius:.15rem;
   color:var(--accent);font:inherit;font-weight:700;text-align:left;
   touch-action:manipulation;-webkit-tap-highlight-color:transparent}
@@ -3099,6 +3105,7 @@ function infoHtml(){
     num(headingOutline(state.outline).length) + " contents headings</p>" +
     '<p class="mono dim" style="margin-top:.25rem">ATA 61 · 568F-1 · ATR 42/72 variants</p>' +
     '<p class="mono dim" style="margin-top:.25rem">Fully indexed · cached on this device</p>' +
+    '<p class="mono dim" style="margin-top:.25rem">Navigator build 23 Dec 2026</p>' +
     '<p style="margin-top:.5rem"><span class="kw-warning">WARNING</span> · ' +
     '<span class="kw-caution">CAUTION</span> · <span class="kw-note">NOTE</span> ' +
     "keep their emphasis in search snippets and in Read → Text, which shows the " +
